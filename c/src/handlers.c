@@ -63,7 +63,7 @@ static void log_json_body_extras(const char *body) {
     if (util_base64_decode(process_data, decoded, sizeof(decoded)) > 0) {
         log_info("processData (decoded): %s", decoded);
     } else {
-        log_info("processData (decoded): [not base64 UTF-8]");
+        log_info("processData (plain): %s", process_data);
     }
 }
 

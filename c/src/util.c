@@ -24,10 +24,9 @@ void util_now_iso(char *buf, size_t buflen) {
 }
 
 void util_fcc_log_time(const char *iso_string, char *buf, size_t buflen) {
-
     int y, mo, d, h, mi, s;
     time_t t;
-    struct tm local;
+    struct tm utc_out;
 
     if (sscanf(iso_string, "%d-%d-%dT%d:%d:%d", &y, &mo, &d, &h, &mi, &s) >= 6) {
         struct tm utc = {0};
@@ -42,11 +41,12 @@ void util_fcc_log_time(const char *iso_string, char *buf, size_t buflen) {
         t = time(NULL);
     }
 
-    if (localtime_r(&t, &local) == NULL) {
-        gmtime_r(&t, &local);
-    }
-    snprintf(buf, buflen, "%04d-%02d-%02dT%02d:%02d:%02dZ", local.tm_year + 1900,
-             local.tm_mon + 1, local.tm_mday, local.tm_hour, local.tm_min, local.tm_sec);
+    /* Always format in UTC when appending the 'Z' designator so logTime matches
+     * the exact Unix epoch timestamp signed inside the hardware TSE. */
+    gmtime_r(&t, &utc_out);
+    snprintf(buf, buflen, "%04d-%02d-%02dT%02d:%02d:%02dZ", utc_out.tm_year + 1900,
+             utc_out.tm_mon + 1, utc_out.tm_mday, utc_out.tm_hour, utc_out.tm_min,
+             utc_out.tm_sec);
 }
 
 int util_random_bytes(uint8_t *buf, size_t len) {
@@ -161,18 +161,38 @@ static int b64_val(int c) {
 }
 
 int util_base64_decode(const char *in, char *out, size_t outlen) {
+    if (!in || !out || outlen == 0) {
+        return -1;
+    }
     size_t len = strlen(in);
     size_t o = 0;
+    size_t non_ws = 0;
+    int pad_count = 0;
     uint32_t buf = 0;
     int bits = 0;
 
     for (size_t i = 0; i < len; i++) {
-        if (in[i] == '=' || in[i] == '\n' || in[i] == '\r') {
+        unsigned char ch = (unsigned char)in[i];
+        if (ch == '\n' || ch == '\r' || ch == ' ' || ch == '\t') {
             continue;
         }
-        int v = b64_val(in[i]);
-        if (v < 0) {
+        non_ws++;
+        if (ch == '=') {
+            pad_count++;
+            if (pad_count > 2) {
+                return -1;
+            }
             continue;
+        }
+        if (pad_count > 0) {
+            /* Data characters after '=' padding are invalid Base64. */
+            return -1;
+        }
+        int v = b64_val((int)ch);
+        if (v < 0) {
+            /* Reject any non-Base64 character (e.g. '^', '.', '_', ':') so
+             * plaintext processData is never silently corrupted into binary. */
+            return -1;
         }
         buf = (buf << 6) | (uint32_t)v;
         bits += 6;
@@ -183,6 +203,17 @@ int util_base64_decode(const char *in, char *out, size_t outlen) {
             }
             out[o++] = (char)((buf >> bits) & 0xFF);
         }
+    }
+    if (non_ws == 0) {
+        out[0] = '\0';
+        return 0;
+    }
+    if ((non_ws % 4) != 0) {
+        return -1;
+    }
+    /* Remaining unused bits in the final quantum must be zero per RFC 4648. */
+    if (bits > 0 && (buf & ((1u << bits) - 1u)) != 0) {
+        return -1;
     }
     if (o >= outlen) {
         return -1;
