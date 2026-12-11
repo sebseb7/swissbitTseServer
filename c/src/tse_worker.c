@@ -84,7 +84,7 @@ int tse_worker_init(void) {
 void tse_worker_shutdown(void) {
     pthread_mutex_lock(&s_mu);
     s_running = false;
-    pthread_cond_signal(&s_cond);
+    pthread_cond_broadcast(&s_cond);
     pthread_mutex_unlock(&s_mu);
 
     pthread_join(s_thread, NULL);
@@ -105,12 +105,13 @@ int tse_worker_run(tse_worker_fn_t fn, void *arg) {
         pthread_cond_destroy(&job.cond);
         return -1;
     }
-    /* Wait for any previous job to be picked up (future-proof). */
+    /* Wait for any previous job to be picked up. */
     while (s_pending) {
         pthread_cond_wait(&s_cond, &s_mu);
     }
     s_pending = &job;
-    pthread_cond_signal(&s_cond);
+    /* Broadcast so we wake the worker thread even if other callers wait on s_cond. */
+    pthread_cond_broadcast(&s_cond);
     pthread_mutex_unlock(&s_mu);
 
     /* Block until the worker signals completion. */

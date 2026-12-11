@@ -153,12 +153,7 @@ void store_shutdown(void) {
     }
 }
 
-static int store_register_client_locked(const char *serial_number) {
-    if (tse_worm_is_active()) {
-        reg_client_job_t job = { .client_id = serial_number, .rc = -1 };
-        tse_worker_run(reg_client_fn, &job);
-        return job.rc;
-    }
+static int store_register_client_sim_locked(const char *serial_number) {
     char now[64];
     util_now_iso(now, sizeof(now));
     const char *sql =
@@ -250,29 +245,9 @@ static int store_list_open_transactions_locked(const char *client_id, tse_transa
     return 0;
 }
 
-static int store_start_transaction_locked(const char *client_id, const char *process_type,
-                                          const char *process_data, const char *external_tx_id,
-                                          tse_transaction_t *out) {
-    if (tse_worm_is_active()) {
-        start_tx_job_t job = {
-            .client_id    = client_id,
-            .process_type = process_type,
-            .process_data = process_data,
-            .out          = out,
-            .rc           = -1,
-        };
-        tse_worker_run(start_tx_fn, &job);
-        if (job.rc != 0) {
-            log_error("%s", job.err);
-            return -1;
-        }
-        if (external_tx_id && external_tx_id[0]) {
-            strncpy(out->external_transaction_id, external_tx_id,
-                    sizeof(out->external_transaction_id) - 1);
-        }
-        record_transaction_open(out, external_tx_id);
-        return 0;
-    }
+static int store_start_transaction_sim_locked(const char *client_id, const char *process_type,
+                                              const char *process_data, const char *external_tx_id,
+                                              tse_transaction_t *out) {
     int64_t tx_num = db_increment_counter("transaction_counter");
     int64_t sig_counter = db_increment_counter("signature_counter");
     char now[64];
@@ -322,30 +297,11 @@ static int store_start_transaction_locked(const char *client_id, const char *pro
     return 0;
 }
 
-static int store_finish_transaction_locked(const char *client_id, int64_t transaction_number,
-                                           const char *process_type, const char *process_data,
-                                           tse_transaction_t *out, char *err_code,
-                                           size_t err_code_len, char *err_msg,
-                                           size_t err_msg_len) {
-    if (tse_worm_is_active()) {
-        finish_tx_job_t job = {
-            .client_id          = client_id,
-            .transaction_number = transaction_number,
-            .process_type       = process_type,
-            .process_data       = process_data,
-            .out                = out,
-            .err_code           = err_code,
-            .err_code_len       = err_code_len,
-            .err_msg            = err_msg,
-            .err_msg_len        = err_msg_len,
-            .rc                 = -1,
-        };
-        tse_worker_run(finish_tx_fn, &job);
-        if (job.rc == 0) {
-            record_transaction_finished(transaction_number);
-        }
-        return job.rc;
-    }
+static int store_finish_transaction_sim_locked(const char *client_id, int64_t transaction_number,
+                                               const char *process_type, const char *process_data,
+                                               tse_transaction_t *out, char *err_code,
+                                               size_t err_code_len, char *err_msg,
+                                               size_t err_msg_len) {
     (void)client_id;
     const char *get_sql = "SELECT transaction_number, client_id, external_transaction_id, "
                           "process_type, process_data, state, time_start, time_end, "
@@ -413,21 +369,8 @@ static int store_finish_transaction_locked(const char *client_id, int64_t transa
     return 0;
 }
 
-static void store_info_locked(tse_info_t *info) {
+static void store_info_sim_locked(tse_info_t *info) {
     memset(info, 0, sizeof(*info));
-    if (tse_worm_is_active()) {
-        fill_info_job_t job = { .info = info };
-        tse_worker_run(fill_info_fn, &job);
-        util_strlcpy(info->fcc_version, g_config.fcc_version, sizeof(info->fcc_version));
-        util_strlcpy(info->db_path, g_config.tse_device, sizeof(info->db_path));
-        info->initialized = true;
-        if (g_created_at[0]) {
-            util_strlcpy(info->created_at, g_created_at, sizeof(info->created_at));
-        } else {
-            db_get_setting("created_at", info->created_at, sizeof(info->created_at));
-        }
-        return;
-    }
     char buf[128];
     db_get_setting("tse_serial", buf, sizeof(buf));
     store_normalize_serial(buf, info->serial_number, sizeof(info->serial_number));
@@ -469,16 +412,26 @@ static void store_info_locked(tse_info_t *info) {
 }
 
 /*
- * Public entry points. Requests are served concurrently, but the TSE has a
- * single monotonic signature counter and the sequences below read state and
- * then write it back, so each operation runs to completion before the next
- * one starts. The hardware itself is serialised anyway (tse_worker plus
- * g_worm_mu), so this costs nothing in hardware mode.
+ * Public entry points.
+ *
+ * IMPORTANT: Never hold db_lock() across tse_worker_run()!
+ * Hardware TSE operations run on the dedicated tse_worker thread and call
+ * db_get_setting()/db_set_setting() (which acquire db_lock()). Holding
+ * db_lock() in the calling HTTP thread while blocking on tse_worker_run()
+ * causes an immediate AB-BA deadlock that freezes every HTTP worker thread.
+ * Hardware calls are already serialized by tse_worker + g_worm_mu; we only
+ * acquire db_lock() for the short SQLite mirror updates after tse_worker_run
+ * returns (and for simulator-mode transactions).
  */
 
 int store_register_client(const char *serial_number) {
+    if (tse_worm_is_active()) {
+        reg_client_job_t job = { .client_id = serial_number, .rc = -1 };
+        tse_worker_run(reg_client_fn, &job);
+        return job.rc;
+    }
     db_lock();
-    int rc = store_register_client_locked(serial_number);
+    int rc = store_register_client_sim_locked(serial_number);
     db_unlock();
     return rc;
 }
@@ -510,9 +463,31 @@ int64_t store_count_open_transactions(const char *client_id) {
 int store_start_transaction(const char *client_id, const char *process_type,
                             const char *process_data, const char *external_tx_id,
                             tse_transaction_t *out) {
+    if (tse_worm_is_active()) {
+        start_tx_job_t job = {
+            .client_id    = client_id,
+            .process_type = process_type,
+            .process_data = process_data,
+            .out          = out,
+            .rc           = -1,
+        };
+        tse_worker_run(start_tx_fn, &job);
+        if (job.rc != 0) {
+            log_error("%s", job.err);
+            return -1;
+        }
+        if (external_tx_id && external_tx_id[0]) {
+            strncpy(out->external_transaction_id, external_tx_id,
+                    sizeof(out->external_transaction_id) - 1);
+        }
+        db_lock();
+        record_transaction_open(out, external_tx_id);
+        db_unlock();
+        return 0;
+    }
     db_lock();
-    int rc = store_start_transaction_locked(client_id, process_type, process_data, external_tx_id,
-                                            out);
+    int rc = store_start_transaction_sim_locked(client_id, process_type, process_data,
+                                                external_tx_id, out);
     db_unlock();
     return rc;
 }
@@ -521,17 +496,52 @@ int store_finish_transaction(const char *client_id, int64_t transaction_number,
                              const char *process_type, const char *process_data,
                              tse_transaction_t *out, char *err_code, size_t err_code_len,
                              char *err_msg, size_t err_msg_len) {
+    if (tse_worm_is_active()) {
+        finish_tx_job_t job = {
+            .client_id          = client_id,
+            .transaction_number = transaction_number,
+            .process_type       = process_type,
+            .process_data       = process_data,
+            .out                = out,
+            .err_code           = err_code,
+            .err_code_len       = err_code_len,
+            .err_msg            = err_msg,
+            .err_msg_len        = err_msg_len,
+            .rc                 = -1,
+        };
+        tse_worker_run(finish_tx_fn, &job);
+        if (job.rc == 0) {
+            db_lock();
+            record_transaction_finished(transaction_number);
+            db_unlock();
+        }
+        return job.rc;
+    }
     db_lock();
-    int rc = store_finish_transaction_locked(client_id, transaction_number, process_type,
-                                             process_data, out, err_code, err_code_len, err_msg,
-                                             err_msg_len);
+    int rc = store_finish_transaction_sim_locked(client_id, transaction_number, process_type,
+                                                 process_data, out, err_code, err_code_len, err_msg,
+                                                 err_msg_len);
     db_unlock();
     return rc;
 }
 
 void store_info(tse_info_t *info) {
+    if (tse_worm_is_active()) {
+        memset(info, 0, sizeof(*info));
+        fill_info_job_t job = { .info = info };
+        tse_worker_run(fill_info_fn, &job);
+        util_strlcpy(info->fcc_version, g_config.fcc_version, sizeof(info->fcc_version));
+        util_strlcpy(info->db_path, g_config.tse_device, sizeof(info->db_path));
+        info->initialized = true;
+        if (g_created_at[0]) {
+            util_strlcpy(info->created_at, g_created_at, sizeof(info->created_at));
+        } else {
+            db_get_setting("created_at", info->created_at, sizeof(info->created_at));
+        }
+        return;
+    }
     db_lock();
-    store_info_locked(info);
+    store_info_sim_locked(info);
     db_unlock();
 }
 
